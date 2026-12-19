@@ -1,0 +1,50 @@
+name: Release Go SDK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: go-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref_type == 'tag' && github.repository == 'ak0-app/ak0-go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify module identity and public installation
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          module=github.com/ak0-app/ak0-go
+          test "$(go list -m)" = "$module"
+          grep -Fx "const Version = \"${GITHUB_REF_NAME#v}\"" api.go
+          export GOMODCACHE="$RUNNER_TEMP/gomod"
+          cd "$RUNNER_TEMP"
+          go mod init example.org/ak0-release
+          GOPROXY='https://proxy.golang.org|direct' go get "$module@$GITHUB_REF_NAME"
+          test "$(go list -m -f '{{.Version}}' "$module")" = "$GITHUB_REF_NAME"
+          go mod verify
+          go build "$module"
+          for f in go.mod api.go client.go LICENSE; do
+            cmp "$GITHUB_WORKSPACE/$f" "$GOMODCACHE/$module@$GITHUB_REF_NAME/$f"
+          done
+      - name: Publish the GitHub release once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "GitHub release already exists."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "AK0 Go SDK $GITHUB_REF_NAME" \
+            --notes "Install with go get github.com/ak0-app/ak0-go@$GITHUB_REF_NAME"

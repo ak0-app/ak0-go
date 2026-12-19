@@ -1,63 +1,98 @@
 # AK0 Auth for Go
 
-适用于 Go 1.22 及以上的服务端 SDK，只依赖标准库。每个应用环境创建一个 `*ak0.Client`，在多个 goroutine 间复用。服务密钥、短期票据、会话令牌和 MFA 续步只保存在后端。
+Use this server SDK to register users, sign them in, handle multi-factor authentication (MFA), and manage sessions. It requires Go 1.22 or later and uses only the standard library.
 
-## 安装
+Keep service keys, service tickets, session tokens, and MFA continuation tokens on the server. Create one `*ak0.Client` per service key and share it across goroutines.
+
+## Install
+
+Run this command from your Go module.
 
 ```sh
 go get github.com/ak0-app/ak0-go@v1.0.1
 ```
 
-在服务端项目中使用 `import ak0 "github.com/ak0-app/ak0-go"`。
+Import the SDK with `import ak0 "github.com/ak0-app/ak0-go"`.
 
-## 本地接入
+### Use a local copy
 
-把整个 `sdk-go` 目录放到 Go 项目下的 `third_party/sdk-go`。在项目根目录执行以下命令，添加本地模块依赖。路径里的 `v0.0.0` 只用于本地替换。
+To build from a local checkout or the AK0 examples archive, copy the SDK directory to `third_party/sdk-go` in your project. Run these commands from the project root. The placeholder version `v0.0.0` is only for this local replacement.
 
 ```sh
 go mod edit -require=github.com/ak0-app/ak0-go@v0.0.0
 go mod edit -replace=github.com/ak0-app/ak0-go=./third_party/sdk-go
 ```
 
-在 Studio 创建 Sandbox 应用。通过服务端密钥管理器提供带 `auth:challenge` 权限的 `AK0_APP_SERVICE_KEY`。在 SDK 目录执行 `go run ./example`，验证换票和发信配置。这个示例不发邮件，`not_checked` 表示尚未验证实际送达。
+## Check your configuration
 
-默认连接生产平台 `https://ak0.app`。使用 BOE 平台签发的密钥时，示例从 `AK0_API_ORIGIN` 读取 `https://boe.api.ak0.app`，业务代码用 `ak0.NewClientWithOptions(key, ak0.Options{Origin: ak0.BOE})`。SDK 自动添加 `/api/v1`。Sandbox 和 Live 分别由密钥里的 `test` 和 `production` 决定，可用 `Options.Environment` 要求精确匹配。单次 HTTP 请求默认超时 10 秒。使用调用方的 context 控制整次调用。
+1. Create a Sandbox app in AK0 Studio and grant its service key the `auth:challenge` scope.
+2. Use your server's secret manager to set `AK0_APP_SERVICE_KEY`.
+3. From the SDK directory, run the [readiness example](example/main.go).
 
-## 登录与会话
+```sh
+go run ./example
+```
+
+The example exchanges the key for a service ticket and checks the email configuration. It does not send an email. A delivery status of `not_checked` means actual delivery is unverified.
+
+The default API origin is `https://ak0.app`. For a key issued on BOE, set `AK0_API_ORIGIN=https://boe.api.ak0.app` when running the example. In application code, use `ak0.NewClientWithOptions(key, ak0.Options{Origin: ak0.BOE})`. The SDK appends `/api/v1` and applies a 10-second timeout to each HTTP request. Use the caller's `context.Context` to set a deadline for the entire operation.
+
+The service key selects the app environment. Sandbox uses `test` and Live uses `production`. Set `Options.Environment` to reject keys for any other environment.
+
+## Sign in and validate a session
+
+Initialize the client at startup with `client, err := ak0.NewClient(os.Getenv("AK0_APP_SERVICE_KEY"))` and check `err`. Password sign-in requires `auth:login` and session validation requires `sessions:validate`. Pass the stable user ID assigned by your application. If a user enters an email address, look up the ID in your own directory first.
 
 ```go
 package account
 
 import (
-    "context"
+	"context"
 
-    ak0 "github.com/ak0-app/ak0-go"
+	ak0 "github.com/ak0-app/ak0-go"
 )
 
 func SignIn(ctx context.Context, client *ak0.Client, userID, password string) (ak0.LoginResult, error) {
-    return client.LoginWithPassword(ctx, ak0.LoginWithPasswordRequest{
-        UserID: userID, Password: password,
-    })
+	return client.LoginWithPassword(ctx, ak0.LoginWithPasswordRequest{
+		UserID: userID, Password: password,
+	})
 }
 
 func CurrentUser(ctx context.Context, client *ak0.Client, token string) (string, bool, error) {
-    state, err := client.ValidateSession(ctx, ak0.ValidateSessionRequest{SessionToken: token})
-    if err != nil || !state.Active { return "", false, err }
-    return state.UserID, true, nil
+	state, err := client.ValidateSession(ctx, ak0.ValidateSessionRequest{SessionToken: token})
+	if err != nil || !state.Active {
+		return "", false, err
+	}
+	return state.UserID, true, nil
 }
 ```
 
-服务启动时用 `client, err := ak0.NewClient(os.Getenv("AK0_APP_SERVICE_KEY"))` 初始化并检查错误。登录要求 `auth:login`，会话检查要求 `sessions:validate`。传入应用分配的稳定用户 ID。邮箱登录先从自己的邮箱目录查到该 ID。
+Check `err` before reading `result.Status`.
 
-- 先检查 `err`，只有 `result.Status == "authenticated"` 时才能建立会话。保存 `result.SessionToken` 到服务端会话，向客户端发自己的会话标识。
-- `result.Status == "mfa_required"` 要求继续验证或绑定。按 `result.NextStep` 和 `result.Methods` 展示可用方式。将 `result.ContinuationToken` 绑定到当前登录流程。TOTP 验证使用 `VerifyTOTP`。
-- 注册使用 `StartRegistration` 和 `FinishRegistration`，要求 `auth:register`。请求同时签发会话时把 `IssueSession` 设为指向 true 的指针并授予 `auth:login`。注册成功也可能需要继续 MFA。
-- 邮箱验证码登录使用 `StartEmailLogin` 和 `FinishEmailLogin`。会话续期和撤销使用 `RefreshSession`、`RevokeSession`，分别需要 `sessions:refresh`、`sessions:revoke`。
+- When `result.Status == "authenticated"`, store `result.SessionToken` in a server-side session. Return only your application's session ID to the client.
+- When `result.Status == "mfa_required"`, use `result.NextStep` and `result.Methods` to prompt for enrollment or verification. Bind `result.ContinuationToken` to the current sign-in attempt. Use `VerifyTOTP` to verify a TOTP code.
 
-## 错误与重试
+## Other authentication flows
 
-用 `var api *ak0.APIError` 和 `errors.As(err, &api)` 读取 `Status`、`Code`、`RequestID` 和 `RetryAfter`。限流时按返回时间等待。带幂等键的写操作默认生成新键。如果准备在失败后核对或重试，首次调用就指定 `IdempotencyKey`，相同请求复用同一个键。键长 8 至 128，只允许 ASCII 字母、数字、下划线和连字符。
+| Task | Methods | Required scope |
+| --- | --- | --- |
+| Register a user | `StartRegistration`, `FinishRegistration` | `auth:register` |
+| Sign in with an email code | `StartEmailLogin`, `FinishEmailLogin` | `auth:login` |
+| Refresh a session | `RefreshSession` | `sessions:refresh` |
+| Revoke a session | `RevokeSession` | `sessions:revoke` |
 
-SDK 只在收到 `SERVICE_TICKET_INVALID` 时对允许重试的操作重新换票并重试一次。Passkey 完成步骤、社交登录或注册完成、绑定完成和解绑不自动重放。收到 `SOCIAL_LINK_UNCONFIRMED` 时用原用户 ID 和操作 ID 调用 `GetUserOperation` 对账。WebAuthn 的 `PublicKey` 和 `Response` 使用 `json.RawMessage` 传递，保留扩展字段。
+To request a session during registration, set `IssueSession` to a pointer to `true` and also grant `auth:login`. Create the session only when `result.Status == "authenticated"`. Registration may still require MFA.
 
-本地执行 `go test -race ./...` 使用回环模拟服务。执行 `go doc -all .` 查看完整方法和权限。字段定义见 [OpenAPI](https://ak0.app/docs/openapi.json)。
+## Errors and retries
+
+Declare `var api *ak0.APIError` and use `errors.As(err, &api)` to inspect `Status`, `Code`, `RequestID`, and `RetryAfter`. If AK0 rate-limits a request, wait for the indicated interval before retrying.
+
+For writes that support idempotency, the SDK generates a fresh key by default. If you may need to retry a write or check its outcome, set `IdempotencyKey` on the first attempt and reuse that key for the same request. Keys must contain 8 to 128 ASCII letters, digits, underscores, or hyphens.
+
+On `SERVICE_TICKET_INVALID`, the SDK obtains a new ticket and retries eligible requests once. The SDK does not retry the final step of a passkey flow, social sign-in, social registration, or account linking. It also does not retry unlinking. On `SOCIAL_LINK_UNCONFIRMED`, call `GetUserOperation` with the original user and operation IDs to check the outcome.
+
+WebAuthn fields `PublicKey` and `Response` use `json.RawMessage` to preserve extension fields.
+
+## Development
+
+Run `go test -race ./...` against a local mock server. Run `go doc -all .` to view the API reference with methods and scopes. See the [OpenAPI specification](https://ak0.app/docs/openapi.json) for field definitions.
